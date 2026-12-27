@@ -1,0 +1,131 @@
+name: Conventional Commits policy
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Open pull request number to recheck
+        required: true
+        type: number
+
+permissions:
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: conventional-commits-${{ github.event.pull_request.number || inputs.pull_request }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate pull request metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Run only trusted base workflow code. Do not check out or execute PR files.
+      - name: Report title and commit validation on the PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          CONTEXT = "Conventional Commits / PR policy"
+          SUBJECT = re.compile(
+              r"(?:feat|fix|bug|security|dev|test|doc|docs|style|refactor|perf|build|ci|chore|revert|release|deps)"
+              r"(?:\([^()\s]+\))?!?: \S.*"
+          )
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api = os.environ["GITHUB_API_URL"]
+          run_url = f'{os.environ["GITHUB_SERVER_URL"]}/{repo}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+              event = json.load(event_file)
+          number = int((event.get("pull_request") or {}).get("number") or event["inputs"]["pull_request"])
+          if number <= 0:
+              raise ValueError("The pull request number must be positive.")
+          endpoint = f"/repos/{repo}/pulls/{number}"
+
+          def request(path, payload=None):
+              headers = {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "User-Agent": "conventional-commits-policy",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+              body = None
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(api + path, data=body, headers=headers)
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as response:
+                          return json.load(response)
+                  except urllib.error.HTTPError as error:
+                      if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                          raise
+                  except (TimeoutError, urllib.error.URLError):
+                      if attempt == 2:
+                          raise
+                  time.sleep(2 ** attempt)
+
+          def status(sha, state, description):
+              request(f"/repos/{repo}/statuses/{sha}", {
+                  "state": state, "context": CONTEXT, "description": description, "target_url": run_url,
+              })
+
+          def validate(pr):
+              problems = []
+              if not SUBJECT.fullmatch(pr["title"]):
+                  problems.append("PR title must use type(scope): description.")
+              expected = pr["commits"]
+              if not 1 <= expected <= 250:
+                  problems.append("Use a pull request with 1 to 250 commits so GitHub returns every commit.")
+                  return problems
+              count = 0
+              for page in range(1, (expected + 99) // 100 + 1):
+                  commits = request(f"{endpoint}/commits?per_page=100&page={page}")
+                  count += len(commits)
+                  for commit in commits:
+                      lines = commit["commit"]["message"].splitlines()
+                      if not lines or not SUBJECT.fullmatch(lines[0]):
+                          problems.append(f'Commit {commit["sha"][:12]} must use type(scope): description.')
+              if count != expected:
+                  problems.append("GitHub returned an incomplete commit list. Re-run this check.")
+              return problems
+
+          def revision(pr):
+              return pr["head"]["sha"], pr["base"]["sha"], pr["title"], pr["commits"]
+
+          pr = request(endpoint)
+          if pr["state"] != "open":
+              sys.exit("The pull request is closed.")
+          if pr["base"]["ref"] != event["repository"]["default_branch"]:
+              sys.exit("The required Conventional Commits check applies to the default branch.")
+          sha = pr["head"]["sha"]
+          status(sha, "pending", "Checking the pull request title and every commit subject.")
+          try:
+              problems = validate(pr)
+              current = request(endpoint)
+              if current["state"] != "open" or revision(current) != revision(pr):
+                  sys.exit("The pull request changed during validation. Its newer event will recheck it.")
+          except Exception:
+              status(sha, "error", "Unable to validate the pull request. Re-run the workflow.")
+              raise
+
+          if problems:
+              for problem in problems:
+                  print(problem)
+              status(sha, "failure", "Use Conventional Commits for the PR title and every commit subject.")
+              sys.exit(1)
+          status(sha, "success", "The pull request title and every commit subject are conventional.")
+          PY
